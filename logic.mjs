@@ -420,8 +420,16 @@ export function parseRoute(hash) {
   switch (match[1]) {
     case "r":
       return validId(value) ? { view: "room", room: value } : home;
-    case "s":
-      return validId(value) ? { view: "section", section: value } : home;
+    case "s": {
+      // Фильтр раздела — после «?»: #/s/sofas?c=blue,grey&w=180-220&k=corner.
+      const at = value.indexOf("?");
+      const section = at < 0 ? value : value.slice(0, at);
+      if (!validId(section)) return home;
+      const filters = parseFilters(at < 0 ? "" : value.slice(at + 1));
+      return filterCount(filters) > 0
+        ? { view: "section", section, filters }
+        : { view: "section", section };
+    }
     case "i": {
       const code = canonicalCode(value);
       return code ? { view: "item", code } : home;
@@ -443,8 +451,11 @@ export function formatRoute(route) {
       return "#/cart";
     case "room":
       return validId(route.room) ? `#/r/${route.room}` : "#/";
-    case "section":
-      return validId(route.section) ? `#/s/${route.section}` : "#/";
+    case "section": {
+      if (!validId(route.section)) return "#/";
+      const filters = formatFilters(route.filters);
+      return filters ? `#/s/${route.section}?${filters}` : `#/s/${route.section}`;
+    }
     case "item": {
       const code = canonicalCode(route.code);
       return code ? `#/i/${code}` : "#/";
@@ -842,4 +853,177 @@ export function beaconSend(url, body, env = globalThis) {
   } catch {
     return false;
   }
+}
+
+// ——— Фильтры раздела: цвет, ширина, вид. Данные — data/facets.json (собирает build/facets.py):
+// { v, items: { КОД: { c: ["beige"], w: 220, k: "corner" } } }. Нет файла или он битый — фильтров нет.
+
+export const COLOR_IDS = Object.freeze([
+  "white", "beige", "grey", "black", "brown", "green", "blue", "pink", "red", "yellow",
+]);
+const KIND_PATTERN = /^[a-z]{2,20}$/;
+const WIDTH_PATTERN = /^(\d{1,4})?-(\d{1,4})?$/;
+
+export function emptyFilters() {
+  return { c: [], w: null, k: [] };
+}
+
+function parseWidth(text) {
+  const match = typeof text === "string" ? WIDTH_PATTERN.exec(text) : null;
+  if (!match || (match[1] === undefined && match[2] === undefined)) return null;
+  const lo = match[1] === undefined ? null : Number(match[1]);
+  const hi = match[2] === undefined ? null : Number(match[2]);
+  return lo !== null && hi !== null && lo >= hi ? null : { lo, hi };
+}
+
+function widthId({ lo, hi }) {
+  return `${lo ?? ""}-${hi ?? ""}`;
+}
+
+/** Чистый фильтр: известные цвета в порядке COLOR_IDS, виды по алфавиту, ширина — «от-до» в см. */
+export function normalizeFilters(filters) {
+  const result = emptyFilters();
+  if (!isRecord(filters)) return result;
+  if (Array.isArray(filters.c)) result.c = COLOR_IDS.filter((id) => filters.c.includes(id));
+  if (Array.isArray(filters.k)) {
+    result.k = [...new Set(filters.k.filter((kind) => typeof kind === "string" && KIND_PATTERN.test(kind)))].sort();
+  }
+  const width = parseWidth(filters.w);
+  if (width) result.w = widthId(width);
+  return result;
+}
+
+export function parseFilters(text) {
+  const raw = emptyFilters();
+  if (typeof text !== "string") return raw;
+  for (const part of text.split("&")) {
+    const at = part.indexOf("=");
+    if (at < 1) continue;
+    const key = part.slice(0, at);
+    const values = part.slice(at + 1).split(",").filter(Boolean);
+    if (key === "c" || key === "k") raw[key] = values;
+    else if (key === "w" && values.length === 1) raw.w = values[0];
+  }
+  return normalizeFilters(raw);
+}
+
+export function formatFilters(filters) {
+  const clean = normalizeFilters(filters);
+  const parts = [];
+  if (clean.c.length) parts.push(`c=${clean.c.join(",")}`);
+  if (clean.w) parts.push(`w=${clean.w}`);
+  if (clean.k.length) parts.push(`k=${clean.k.join(",")}`);
+  return parts.join("&");
+}
+
+export function filterCount(filters) {
+  const clean = normalizeFilters(filters);
+  return clean.c.length + (clean.w ? 1 : 0) + clean.k.length;
+}
+
+/** Map код → { c, w, k } только для вещей каталога; null — файла нет или он пустой/битый. */
+export function createFacets(json, catalog) {
+  if (!isRecord(json) || !isRecord(json.items)) return null;
+  const result = new Map();
+  for (const [raw, record] of Object.entries(json.items)) {
+    const code = canonicalCode(raw);
+    if (!code || !catalog.itemByCode(code) || !isRecord(record)) continue;
+    const c = Array.isArray(record.c) ? COLOR_IDS.filter((id) => record.c.includes(id)) : [];
+    if (Array.isArray(record.c) && record.c[0] && c.includes(record.c[0])) {
+      c.splice(c.indexOf(record.c[0]), 1);
+      c.unshift(record.c[0]); // главный цвет — первым, как в файле
+    }
+    const w = Number.isInteger(record.w) && record.w > 0 && record.w < 10000 ? record.w : null;
+    const k = typeof record.k === "string" && KIND_PATTERN.test(record.k) ? record.k : null;
+    result.set(code, Object.freeze({ c: Object.freeze(c), w, k }));
+  }
+  return result.size > 0 ? result : null;
+}
+
+function niceWidth(value) {
+  const step = value >= 100 ? 10 : 5;
+  return Math.round(value / step) * step;
+}
+
+/** Диапазоны ширины по самим вещам раздела: 3–4 куска примерно поровну, границы круглые. */
+export function widthRanges(widths) {
+  const sorted = widths.filter((w) => Number.isFinite(w)).sort((a, b) => a - b);
+  if (sorted.length < 8) return [];
+  const parts = sorted.length >= 24 ? 4 : 3;
+  const bounds = [];
+  for (let i = 1; i < parts; i += 1) {
+    const bound = niceWidth(sorted[Math.floor((sorted.length * i) / parts)]);
+    if (bound > sorted[0] && bound <= sorted[sorted.length - 1] && !(bound <= bounds.at(-1))) {
+      bounds.push(bound);
+    }
+  }
+  if (bounds.length === 0) return [];
+  const ranges = [];
+  let lo = null;
+  for (const hi of bounds) {
+    ranges.push({ id: widthId({ lo, hi }), lo, hi });
+    lo = hi;
+  }
+  ranges.push({ id: widthId({ lo, hi: null }), lo, hi: null });
+  return ranges;
+}
+
+function inWidth(width, id) {
+  const range = parseWidth(id);
+  return range !== null && width !== null
+    && (range.lo === null || width >= range.lo)
+    && (range.hi === null || width < range.hi);
+}
+
+function matchesFilters(record, filters, skip) {
+  if (skip !== "c" && filters.c.length && !(record?.c ?? []).some((id) => filters.c.includes(id))) return false;
+  if (skip !== "w" && filters.w && !inWidth(record?.w ?? null, filters.w)) return false;
+  if (skip !== "k" && filters.k.length && !filters.k.includes(record?.k)) return false;
+  return true;
+}
+
+/** Вещи раздела под фильтром; noWidth — сколько скрыто только из-за того, что у вещи нет размера. */
+export function applyFilters(codes, facets, filters) {
+  const clean = normalizeFilters(filters);
+  if (!facets || filterCount(clean) === 0) return { codes: [...codes], noWidth: 0 };
+  const shown = codes.filter((code) => matchesFilters(facets.get(code), clean));
+  const noWidth = clean.w
+    ? codes.filter((code) => (facets.get(code)?.w ?? null) === null && matchesFilters(facets.get(code), clean, "w")).length
+    : 0;
+  return { codes: shown, noWidth };
+}
+
+/**
+ * Варианты для листа фильтров: всё, что есть в разделе, и сколько вещей даст каждый вариант
+ * при остальных выбранных фильтрах (0 — выбрать нельзя). Вид — только если в разделе их 2+.
+ */
+export function facetOptions(codes, facets, filters) {
+  const clean = normalizeFilters(filters);
+  const records = facets ? codes.map((code) => facets.get(code)) : [];
+  const colors = new Map();
+  const kinds = new Map();
+  const ranges = widthRanges(records.map((record) => record?.w ?? null).filter((w) => w !== null));
+  const widthCounts = new Map(ranges.map((range) => [range.id, 0]));
+
+  for (const record of records) {
+    if (!record) continue;
+    for (const id of record.c) {
+      if (!colors.has(id)) colors.set(id, 0);
+      if (matchesFilters(record, clean, "c")) colors.set(id, colors.get(id) + 1);
+    }
+    if (record.k) {
+      if (!kinds.has(record.k)) kinds.set(record.k, 0);
+      if (matchesFilters(record, clean, "k")) kinds.set(record.k, kinds.get(record.k) + 1);
+    }
+    if (record.w !== null && matchesFilters(record, clean, "w")) {
+      const range = ranges.find((item) => inWidth(record.w, item.id));
+      if (range) widthCounts.set(range.id, widthCounts.get(range.id) + 1);
+    }
+  }
+
+  return {
+    colors: COLOR_IDS.filter((id) => colors.has(id)).map((id) => ({ id, count: colors.get(id) })),
+    widths: ranges.map((range) => ({ ...range, count: widthCounts.get(range.id) })),
+    kinds: kinds.size > 1 ? [...kinds].map(([id, count]) => ({ id, count })) : [],
+  };
 }

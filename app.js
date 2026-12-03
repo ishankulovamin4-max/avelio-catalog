@@ -26,7 +26,13 @@ import {
   EVENTS_URL,
   createTracker,
   beaconSend,
-} from "./logic.mjs?v=ec17fb7b";
+  emptyFilters,
+  normalizeFilters,
+  filterCount,
+  createFacets,
+  applyFilters,
+  facetOptions,
+} from "./logic.mjs?v=66abdc3b";
 
 const BG = "#101112";
 const PAGE_SIZE = 24;
@@ -34,9 +40,39 @@ const THUMB_CONCURRENCY = 8;
 const HOME = { view: "home" };
 const CART = { view: "cart" };
 
+// Фильтры: подписи цветов и видов к кодам из data/facets.json (собирает build/facets.py).
+// Цвет — по главному фото, ориентир. Перевод Germa — miniapp/ua/uk-ui.json.
+const COLORS = {
+  white: { name: "Белый", lower: "белый", swatch: "#efebe4" },
+  beige: { name: "Бежевый", lower: "бежевый", swatch: "#cbb391" },
+  grey: { name: "Серый", lower: "серый", swatch: "#8a8b8d" },
+  black: { name: "Чёрный", lower: "чёрный", swatch: "#1a1a1b" },
+  brown: { name: "Коричневый", lower: "коричневый", swatch: "#7a5236" },
+  green: { name: "Зелёный", lower: "зелёный", swatch: "#4d6e4a" },
+  blue: { name: "Синий", lower: "синий", swatch: "#3c5a8c" },
+  pink: { name: "Розовый", lower: "розовый", swatch: "#d29dad" },
+  red: { name: "Красный", lower: "красный", swatch: "#9d2b31" },
+  yellow: { name: "Жёлто-оранжевый", lower: "жёлто-оранжевый", swatch: "linear-gradient(135deg, #dcb13c 0 50%, #cf6f2a 50% 100%)" },
+};
+const OTHER_KIND = "Другое";
+const KINDS = {
+  sofas: { straight: "Прямые", corner: "Угловые", modular: "Модульные", set: "Диванные группы" },
+  tables: { table: "Столы", set: "Обеденные группы" },
+  chairs: { chair: "Стулья", bar: "Барные" },
+  coffee: { coffee: "Журнальные", side: "Приставные" },
+  cabinets: { bedside: "Прикроватные", tv: "Под ТВ", dresser: "Комоды", cabinet: "Тумбы" },
+  storage: { buffet: "Буфеты", console: "Консоли", wardrobe: "Шкафы и витрины", rack: "Стеллажи", other: OTHER_KIND },
+  poufs: { banquette: "Банкетки", pouf: "Пуфы", bench: "Скамьи", other: OTHER_KIND },
+  desks: { writing: "Письменные", dressing: "Туалетные", mirror: "Зеркала", other: OTHER_KIND },
+};
+
 const app = document.querySelector("#app");
 const main = document.querySelector("#main");
 const dialog = document.querySelector("#item-dialog");
+const filterSheet = document.createElement("dialog");
+filterSheet.className = "filter-sheet";
+filterSheet.setAttribute("aria-labelledby", "filter-title");
+document.body.append(filterSheet);
 const searchForm = document.querySelector("#search-form");
 const searchInput = document.querySelector("#search");
 const clearSearch = document.querySelector("#search-clear");
@@ -64,6 +100,8 @@ const thumbnails = new Set();
 
 let serial = 0;
 let catalog = null;
+let facets = null;
+let filterState = null;
 let searchIndex = null;
 let loading = false;
 let base = null;
@@ -516,6 +554,11 @@ function navigate(route, { replace = false } = {}) {
 
 function goBack() {
   clearTimeout(searchTimer);
+  // «Назад» Telegram при открытом листе фильтров закрывает только лист.
+  if (filterSheet.open) {
+    closeFilterSheet();
+    return;
+  }
   if (activeState.depth > 0) {
     history.back();
   } else {
@@ -536,6 +579,7 @@ function onHistoryChange() {
   if (marker === handledLocation) return;
 
   clearTimeout(searchTimer);
+  closeFilterSheet();
   rememberBase();
   activeState = nextState;
   activeRoute = parseRoute(location.hash);
@@ -907,9 +951,226 @@ function connectFeed() {
   record.observer.observe(record.more);
 }
 
-function renderFeed(record, title, codes, savedPages) {
-  main.append(heading(title, countText(codes.length)));
-  announce(countText(codes.length));
+function widthLabel(id) {
+  const [lo, hi] = id.split("-");
+  if (!lo) return `до ${hi} см`;
+  if (!hi) return `от ${lo} см`;
+  return `${lo}–${hi} см`;
+}
+
+function kindOptions(sectionId, options) {
+  const names = KINDS[sectionId] ?? {};
+  const order = Object.keys(names);
+  const kinds = options.kinds
+    .filter((option) => names[option.id])
+    .sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+  return kinds.length > 1 ? kinds : [];
+}
+
+function filterSummary(sectionId, filters) {
+  const parts = [];
+  if (filters.c.length) parts.push(filters.c.map((id) => COLORS[id]?.name).filter(Boolean).join(", "));
+  if (filters.w) parts.push(widthLabel(filters.w));
+  if (filters.k.length) parts.push(filters.k.map((id) => KINDS[sectionId]?.[id]).filter(Boolean).join(", "));
+  return parts.filter(Boolean).join(" · ");
+}
+
+function filterIcon() {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  for (const [y, x] of [[7, 15], [12, 8], [17, 13]]) {
+    const line = document.createElementNS(ns, "path");
+    line.setAttribute("d", `M4 ${y}h16`);
+    const knob = document.createElementNS(ns, "circle");
+    knob.setAttribute("cx", String(x));
+    knob.setAttribute("cy", String(y));
+    knob.setAttribute("r", "2.2");
+    svg.append(line, knob);
+  }
+  return svg;
+}
+
+function sectionRoute(sectionId, filters) {
+  return filterCount(filters) > 0
+    ? { view: "section", section: sectionId, filters: normalizeFilters(filters) }
+    : { view: "section", section: sectionId };
+}
+
+function filterBar(context) {
+  const options = facetOptions(context.all, facets, emptyFilters());
+  const hasOptions = options.colors.length > 0 || options.widths.length > 0
+    || kindOptions(context.section.id, options).length > 0;
+  if (!hasOptions) return null;
+
+  const bar = element("div", "filter-bar");
+  const open = button(undefined, "filter-open");
+  open.setAttribute("aria-haspopup", "dialog");
+  open.append(filterIcon(), element("span", "", "Фильтры"));
+  const count = filterCount(context.filters);
+  if (count > 0) open.append(element("span", "filter-badge", String(count)));
+  open.addEventListener("click", () => openFilterSheet(context));
+  bar.append(open);
+
+  if (count > 0) {
+    bar.append(
+      element("p", "filter-summary", filterSummary(context.section.id, context.filters)),
+      resetFiltersButton(context.section.id, "Сбросить", "text-button filter-clear"),
+    );
+  }
+  return bar;
+}
+
+// Сброс заменяет текущую запись истории, как и применение фильтра: «Назад» не ходит по фильтрам.
+function resetFiltersButton(sectionId, text, className) {
+  const reset = button(text, className);
+  reset.addEventListener("click", () => navigate(sectionRoute(sectionId, null), { replace: true }));
+  return reset;
+}
+
+function closeFilterSheet() {
+  filterState = null;
+  if (filterSheet.open) filterSheet.close();
+  app.classList.toggle("is-covered", dialog.open);
+}
+
+function refreshFilterSheet() {
+  const { context, draft, chips, show, reset } = filterState;
+  const options = facetOptions(context.all, facets, draft);
+  const counts = new Map([
+    ...options.colors.map((option) => [`c:${option.id}`, option.count]),
+    ...options.widths.map((option) => [`w:${option.id}`, option.count]),
+    ...options.kinds.map((option) => [`k:${option.id}`, option.count]),
+  ]);
+
+  for (const chip of chips) {
+    const pressed = chip.key === "w" ? draft.w === chip.id : draft[chip.key].includes(chip.id);
+    const count = counts.get(`${chip.key}:${chip.id}`) ?? 0;
+    chip.node.setAttribute("aria-pressed", String(pressed));
+    chip.node.disabled = !pressed && count === 0;
+    chip.count.textContent = String(count);
+  }
+
+  const total = applyFilters(context.all, facets, draft).codes.length;
+  show.textContent = total > 0 ? `Показать ${countText(total)}` : "Нет таких вещей";
+  show.disabled = total === 0;
+  reset.disabled = filterCount(draft) === 0;
+}
+
+function toggleFilter(key, id) {
+  const draft = { ...filterState.draft };
+  if (key === "w") {
+    draft.w = draft.w === id ? null : id;
+  } else {
+    draft[key] = draft[key].includes(id) ? draft[key].filter((value) => value !== id) : [...draft[key], id];
+  }
+  filterState.draft = normalizeFilters(draft);
+  refreshFilterSheet();
+}
+
+function openFilterSheet(context) {
+  if (filterSheet.open) return;
+  const options = facetOptions(context.all, facets, emptyFilters());
+  const state = {
+    context,
+    draft: normalizeFilters(context.filters),
+    chips: [],
+    show: button(undefined, "button button-primary"),
+    reset: button("Сбросить", "button"),
+  };
+  filterState = state;
+  filterSheet.replaceChildren();
+
+  const head = element("header", "filter-head");
+  const title = element("h2", "", "Фильтры");
+  title.id = "filter-title";
+  const close = button("×", "icon-button");
+  close.setAttribute("aria-label", "Закрыть фильтры");
+  close.addEventListener("click", closeFilterSheet);
+  head.append(title, close);
+
+  const body = element("div", "filter-body");
+  const groups = [
+    ["c", "Цвет", "По главному фото — ориентир, не точный оттенок.", options.colors.filter((option) => COLORS[option.id])],
+    ["w", "Ширина", null, options.widths],
+    ["k", "Вид", null, kindOptions(context.section.id, options)],
+  ];
+
+  for (const [key, name, hint, list] of groups) {
+    if (list.length === 0) continue;
+    const group = element("section", "filter-group");
+    group.append(element("h3", "", name));
+    if (hint) group.append(element("p", "filter-hint", hint));
+    const chips = element("div", "chips");
+
+    for (const option of list) {
+      const chip = button(undefined, "chip");
+      if (key === "c") {
+        const swatch = element("span", "swatch");
+        swatch.style.background = COLORS[option.id].swatch;
+        chip.append(swatch);
+      }
+      const label = key === "c" ? COLORS[option.id].name
+        : key === "w" ? widthLabel(option.id)
+          : KINDS[context.section.id][option.id];
+      const count = element("span", "chip-count");
+      chip.append(element("span", "", label), count);
+      chip.addEventListener("click", () => toggleFilter(key, option.id));
+      state.chips.push({ node: chip, key, id: option.id, count });
+      chips.append(chip);
+    }
+
+    group.append(chips);
+    body.append(group);
+  }
+
+  const foot = element("footer", "filter-foot");
+  state.reset.addEventListener("click", () => {
+    state.draft = emptyFilters();
+    refreshFilterSheet();
+  });
+  state.show.addEventListener("click", () => {
+    const route = sectionRoute(context.section.id, state.draft);
+    closeFilterSheet();
+    navigate(route, { replace: true });
+  });
+  foot.append(state.reset, state.show);
+
+  filterSheet.append(head, body, foot);
+  refreshFilterSheet();
+  app.classList.add("is-covered");
+  filterSheet.showModal();
+}
+
+function renderFeed(record, title, codes, savedPages, filtering = null) {
+  const filtered = filtering && filterCount(filtering.filters) > 0;
+  const total = filtered
+    ? `${countText(codes.length)} из ${filtering.all.length}`
+    : countText(codes.length);
+  main.append(heading(title, total));
+  announce(total);
+
+  const bar = filtering ? filterBar(filtering) : null;
+  if (bar) main.append(bar);
+
+  if (filtered && filtering.noWidth > 0) {
+    main.append(element(
+      "p",
+      "filter-note",
+      `Ещё ${countText(filtering.noWidth)} без размера в каталоге — с фильтром ширины не показаны.`,
+    ));
+  }
+
+  if (codes.length === 0 && filtered) {
+    main.append(statePanel(
+      "Ничего не нашли",
+      "Под этот фильтр вещей нет — уберите часть условий.",
+      resetFiltersButton(filtering.section.id, "Сбросить фильтры", "button"),
+      "h2",
+    ));
+    return;
+  }
 
   if (codes.length === 0) {
     const isSearch = record.route.view === "search";
@@ -1069,11 +1330,15 @@ function ensureBase(route, key) {
   } else if (route.view === "section") {
     const section = catalog.sectionById(route.section);
     if (section) {
+      const all = catalog.itemsOfSection(section.id);
+      const filters = normalizeFilters(route.filters);
+      const view = applyFilters(all, facets, filters);
       renderFeed(
         record,
         section.name,
-        catalog.itemsOfSection(section.id),
+        view.codes,
         snapshot?.pages,
+        facets ? { section, all, filters, noWidth: view.noWidth } : null,
       );
     } else {
       main.append(statePanel(
@@ -1313,6 +1578,21 @@ function openLayer(code) {
       info.append(element("p", "item-size", `Размер: ${item.s}`));
     }
 
+    // Цвет — ориентир по главному фото; нажатие — раздел вещи с этим цветом.
+    const colorId = facets?.get(code)?.c[0];
+    const ownSection = catalog.sectionOfItem(code);
+    if (colorId && COLORS[colorId] && ownSection) {
+      const link = routeLink(undefined, sectionRoute(ownSection.id, { c: [colorId] }), "item-color");
+      const swatch = element("span", "swatch");
+      swatch.style.background = COLORS[colorId].swatch;
+      link.append(
+        swatch,
+        element("span", "", `Цвет: ${COLORS[colorId].lower}`),
+        element("span", "item-color-more", "Похожие по цвету"),
+      );
+      info.append(link);
+    }
+
     if (typeof item.d === "string" && item.d.trim() !== "") {
       info.append(element("p", "item-description", item.d));
     }
@@ -1453,15 +1733,27 @@ async function loadCatalog() {
   panel.setAttribute("role", "status");
   main.replaceChildren(panel);
 
+  // Фильтры необязательны: нет файла или он битый — каталог работает как раньше.
+  const facetsRequest = fetch("data/facets.json")
+    .then((response) => (response.ok ? response.json() : null))
+    .catch(() => null);
+
   try {
     const response = await fetch("data/catalog.json");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
     const nextCatalog = createCatalog(await response.json());
     const nextIndex = buildSearchIndex(nextCatalog);
+    let nextFacets = null;
+    try {
+      nextFacets = createFacets(await facetsRequest, nextCatalog);
+    } catch {
+      nextFacets = null;
+    }
 
     catalog = nextCatalog;
     searchIndex = nextIndex;
+    facets = nextFacets;
 
     const cleaned = pruneCart(cart);
     if (serializeCart(cleaned) !== serializeCart(cart)) {
@@ -1517,6 +1809,16 @@ backButton.addEventListener("click", goBack);
 dialog.addEventListener("cancel", (event) => {
   event.preventDefault();
   goBack();
+});
+
+filterSheet.addEventListener("cancel", (event) => {
+  event.preventDefault();
+  closeFilterSheet();
+});
+
+// Нажатие по затемнению вокруг листа закрывает его.
+filterSheet.addEventListener("click", (event) => {
+  if (event.target === filterSheet) closeFilterSheet();
 });
 
 searchInput.addEventListener("input", scheduleSearch);

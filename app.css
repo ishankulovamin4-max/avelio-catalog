@@ -1062,3 +1062,238 @@ img {
     scroll-behavior: auto !important;
   }
 }
+
+/* Фильтры раздела: кнопка над лентой, лист снизу, строка цвета в карточке. */
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  margin: -14px 0 26px;
+}
+
+.filter-open {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 9px;
+  min-height: 42px;
+  padding: 8px 16px 8px 13px;
+  border: 1px solid rgb(238 234 229 / 38%);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.filter-open svg {
+  width: 17px;
+  height: 17px;
+  fill: var(--bg);
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+
+.filter-badge {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  margin-right: -6px;
+  padding: 0 6px;
+  border-radius: 10px;
+  background: var(--text);
+  color: var(--bg);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.filter-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filter-bar .filter-clear {
+  flex: none;
+  margin: 0;
+}
+
+.filter-note {
+  margin: -12px 0 24px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.filter-sheet {
+  position: fixed;
+  inset: auto 0 0;
+  width: 100%;
+  max-width: 560px;
+  max-height: 86vh;
+  max-height: 86dvh;
+  margin: 0 auto;
+  padding: 0;
+  border: 0;
+  border-top: 1px solid var(--rule);
+  border-radius: 22px 22px 0 0;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.filter-sheet[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  animation: sheet-enter 300ms cubic-bezier(.2, .75, .25, 1) both;
+}
+
+.filter-sheet::backdrop {
+  background: rgb(5 5 6 / 62%);
+}
+
+@keyframes sheet-enter {
+  from {
+    opacity: 0;
+    transform: translateY(32px);
+  }
+}
+
+.filter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px calc(var(--pad-right) - 10px) 6px var(--pad-left);
+}
+
+.filter-head h2 {
+  font-size: 21px;
+}
+
+.filter-body {
+  min-height: 0;
+  padding: 0 var(--pad-right) 10px var(--pad-left);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+
+.filter-group {
+  padding: 20px 0 22px;
+}
+
+.filter-group + .filter-group {
+  border-top: 1px solid var(--rule);
+}
+
+.filter-group h3 {
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: .12em;
+  text-transform: uppercase;
+}
+
+.filter-hint {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  padding: 8px 14px;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.2;
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+
+.chip[aria-pressed="true"] {
+  border-color: var(--text);
+  background: rgb(238 234 229 / 9%);
+}
+
+.chip:disabled {
+  opacity: .32;
+}
+
+.chip-count {
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.swatch {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px rgb(238 234 229 / 28%);
+}
+
+.filter-foot {
+  display: grid;
+  grid-template-columns: minmax(0, .75fr) minmax(0, 1.5fr);
+  gap: 10px;
+  padding: 12px var(--pad-right) calc(14px + var(--safe-bottom)) var(--pad-left);
+  border-top: 1px solid var(--rule);
+}
+
+.filter-foot .button {
+  min-width: 0;
+  padding-inline: 10px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.item-color {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  margin-top: 10px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.item-color .swatch {
+  width: 16px;
+  height: 16px;
+}
+
+.item-color-more {
+  margin-left: auto;
+  color: var(--text);
+  font-size: 12px;
+  text-decoration: underline;
+  text-decoration-color: var(--rule);
+  text-underline-offset: 4px;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .filter-sheet[open] {
+    animation: none;
+  }
+}

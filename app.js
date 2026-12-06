@@ -34,6 +34,8 @@ import {
   facetOptions,
 } from "./logic.mjs?v=66abdc3b";
 
+// Версия каталога и фильтров. Ставит deploy.mjs при выкладке, пустая — локальный запуск.
+const DATA_VERSION = "cf55e25555d7";
 const BG = "#101112";
 const PAGE_SIZE = 24;
 const THUMB_CONCURRENCY = 8;
@@ -104,6 +106,8 @@ let facets = null;
 let filterState = null;
 let searchIndex = null;
 let loading = false;
+let catalogVersion = DATA_VERSION;
+let checkingVersion = false;
 let base = null;
 let searchTimer = 0;
 let composing = false;
@@ -1723,6 +1727,89 @@ function scheduleSearch() {
   if (!composing) searchTimer = window.setTimeout(commitSearch, 80);
 }
 
+// Метка версии в адресе: новый каталог не подменится старой копией из кэша.
+function dataUrl(rel, version) {
+  return version ? `${rel}?v=${encodeURIComponent(version)}` : rel;
+}
+
+async function fetchCatalogData(version) {
+  // Фильтры необязательны: нет файла или он битый — каталог работает как раньше.
+  const facetsRequest = fetch(dataUrl("data/facets.json", version))
+    .then((response) => (response.ok ? response.json() : null))
+    .catch(() => null);
+
+  const response = await fetch(dataUrl("data/catalog.json", version));
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+  const nextCatalog = createCatalog(await response.json());
+  const nextIndex = buildSearchIndex(nextCatalog);
+  let nextFacets = null;
+  try {
+    nextFacets = createFacets(await facetsRequest, nextCatalog);
+  } catch {
+    nextFacets = null;
+  }
+  return { catalog: nextCatalog, index: nextIndex, facets: nextFacets };
+}
+
+function applyCatalogData(data) {
+  catalog = data.catalog;
+  searchIndex = data.index;
+  facets = data.facets;
+
+  const cleaned = pruneCart(cart);
+  if (serializeCart(cleaned) !== serializeCart(cart)) {
+    cart = cleaned;
+    persistCart();
+  }
+}
+
+// Новый каталог пришёл, когда экран уже открыт: перерисовать его на месте,
+// с той же прокруткой. Открытую карточку вещи и лист фильтров не трогаем.
+function refreshBase() {
+  if (!base) {
+    renderCurrent();
+    return;
+  }
+
+  rememberBase();
+  const { route, key } = base;
+  base = null;
+  ensureBase(route, key);
+  if (dialog.open) {
+    coveredScroll = app.scrollTop;
+  } else {
+    connectFeed();
+  }
+  syncChrome();
+  scheduleThumbnails();
+}
+
+// Telegram не перезагружает свёрнутое мини-приложение: при возврате
+// сверяем метку каталога на сервере и подгружаем новый без перезапуска.
+async function checkCatalogVersion() {
+  // Без метки (локальный запуск) data/version.json нет — сверять не с чем.
+  if (!DATA_VERSION || !catalog || loading || checkingVersion) return;
+  checkingVersion = true;
+
+  try {
+    const response = await fetch(`data/version.json?t=${Date.now()}`, { cache: "no-store" });
+    if (!response.ok) return;
+
+    const { v } = await response.json();
+    if (typeof v !== "string" || !/^[a-f0-9]{8,64}$/u.test(v) || v === catalogVersion) return;
+
+    const data = await fetchCatalogData(v);
+    applyCatalogData(data);
+    catalogVersion = v;
+    refreshBase();
+  } catch {
+    // Сеть или файл недоступны — остаётся уже открытый каталог.
+  } finally {
+    checkingVersion = false;
+  }
+}
+
 async function loadCatalog() {
   if (loading || catalog) return;
   loading = true;
@@ -1733,34 +1820,8 @@ async function loadCatalog() {
   panel.setAttribute("role", "status");
   main.replaceChildren(panel);
 
-  // Фильтры необязательны: нет файла или он битый — каталог работает как раньше.
-  const facetsRequest = fetch("data/facets.json")
-    .then((response) => (response.ok ? response.json() : null))
-    .catch(() => null);
-
   try {
-    const response = await fetch("data/catalog.json");
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-    const nextCatalog = createCatalog(await response.json());
-    const nextIndex = buildSearchIndex(nextCatalog);
-    let nextFacets = null;
-    try {
-      nextFacets = createFacets(await facetsRequest, nextCatalog);
-    } catch {
-      nextFacets = null;
-    }
-
-    catalog = nextCatalog;
-    searchIndex = nextIndex;
-    facets = nextFacets;
-
-    const cleaned = pruneCart(cart);
-    if (serializeCart(cleaned) !== serializeCart(cart)) {
-      cart = cleaned;
-      persistCart();
-    }
-
+    applyCatalogData(await fetchCatalogData(catalogVersion));
     searchInput.disabled = false;
     renderCurrent();
   } catch {
@@ -1777,6 +1838,9 @@ async function loadCatalog() {
   } finally {
     loading = false;
   }
+
+  // Страница могла прийти из кэша Telegram со старой меткой — сразу сверяем с сервером.
+  checkCatalogVersion();
 }
 
 document.addEventListener("click", (event) => {
@@ -1865,6 +1929,8 @@ if (telegram) {
   telegramCall("setHeaderColor", BG);
   telegramCall("setBackgroundColor", BG);
   telegramCall("setBottomBarColor", BG);
+  // Мини-приложение снова развернули (Bot API 8.0).
+  telegramCall("onEvent", "activated", checkCatalogVersion);
 
   try {
     telegram.BackButton?.onClick(goBack);
@@ -1872,6 +1938,13 @@ if (telegram) {
     // Ошибка API не блокирует остальные переходы.
   }
 }
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") checkCatalogVersion();
+});
+window.addEventListener("pageshow", (event) => {
+  if (event.persisted) checkCatalogVersion();
+});
 
 handledLocation = `${activeState.key}:${location.hash}`;
 writeLocalCart(serializeCart(cart));
